@@ -1,9 +1,11 @@
 import * as childProcess from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
+import * as streams from "@cloudflare/cli-shared-helpers/streams";
 import {
 	extractConfigBindings,
 	getBranchName,
+	previewContainerAppName,
 } from "@cloudflare/deploy-helpers";
 import { defaultWranglerConfig } from "@cloudflare/workers-utils";
 import { runInTempDir } from "@cloudflare/workers-utils/test-helpers";
@@ -45,6 +47,11 @@ describe("wrangler preview", () => {
 	mockAccountId();
 	afterEach(() => {
 		clearOutputFilePath();
+		// Several container tests stub `getScopes` to grant `containers:write`.
+		// `vitest.setup.ts` only clears mock calls, so without an explicit
+		// restore that stub would outlive its test and silently grant the scope
+		// to every later test in the file.
+		vi.restoreAllMocks();
 	});
 
 	describe("getBranchName", () => {
@@ -82,6 +89,20 @@ describe("wrangler preview", () => {
 			vi.stubEnv("CI_COMMIT_REF_NAME", "gitlab-branch");
 
 			expect(getBranchName()).toBe("gitlab-branch");
+		});
+	});
+
+	describe("previewContainerAppName", () => {
+		test("should join worker name, preview slug, and class name with underscores", ({
+			expect,
+		}) => {
+			// This exact format mirrors the EWC server-side `PreviewNamer`, which
+			// is how the control plane identifies the Cloudchamber applications
+			// belonging to a preview when it tears them down. Changing it is a
+			// deliberate, breaking change to both, not a refactor.
+			expect(
+				previewContainerAppName("test-worker", "feature-branch", "MyContainer")
+			).toBe("test-worker_feature-branch_MyContainer");
 		});
 	});
 
@@ -1988,6 +2009,267 @@ describe("wrangler preview", () => {
 			});
 		});
 
+		test("should keep --json output parseable while deploying containers", async ({
+			expect,
+		}) => {
+			writeFileSync(
+				"src/index.ts",
+				"export class MyContainer { fetch() { return new Response('ok'); } } export default { fetch() { return new Response('ok'); } };"
+			);
+			writeFileSync(
+				"wrangler.json",
+				JSON.stringify({
+					name: "test-worker",
+					main: "src/index.ts",
+					compatibility_date: "2025-01-01",
+					previews: {
+						durable_objects: {
+							bindings: [{ name: "MY_CONTAINER", class_name: "MyContainer" }],
+						},
+						containers: [
+							{
+								class_name: "MyContainer",
+								image: "registry.cloudflare.com/some-account-id/test:latest",
+							},
+						],
+					},
+				})
+			);
+			vi.spyOn(user, "getScopes").mockReturnValue(["containers:write"]);
+			let createdApplication: Record<string, unknown> | undefined;
+			msw.use(
+				http.get(
+					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
+					() =>
+						HttpResponse.json(
+							{
+								success: false,
+								result: null,
+								errors: [{ code: 10025, message: "Preview not found" }],
+							},
+							{ status: 404 }
+						)
+				),
+				http.post(
+					`*/accounts/:accountId/workers/workers/:workerId/previews`,
+					() =>
+						HttpResponse.json(
+							{
+								success: true,
+								result: {
+									id: "preview-id-json-containers",
+									name: "feature/my-branch",
+									slug: "feature-my-branch",
+									urls: ["https://test-preview.test-worker.cloudflare.app"],
+									worker_name: "test-worker",
+									created_on: new Date().toISOString(),
+								},
+							},
+							{ status: 201 }
+						)
+				),
+				http.post(
+					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId/deployments`,
+					() =>
+						HttpResponse.json(
+							{
+								success: true,
+								result: {
+									id: "deployment-id-json-containers",
+									preview_id: "preview-id-json-containers",
+									preview_name: "feature/my-branch",
+									urls: ["https://containers.test-worker.cloudflare.app"],
+									compatibility_date: "2025-01-01",
+									env: {
+										MY_CONTAINER: {
+											type: "durable_object_namespace",
+											class_name: "MyContainer",
+											namespace_id: "preview-do-ns-id",
+										},
+									},
+									created_on: new Date().toISOString(),
+								},
+							},
+							{ status: 201 }
+						)
+				),
+				http.get("*/me", () =>
+					HttpResponse.json({
+						success: true,
+						result: {
+							external_account_id: "some-account-id",
+							limits: { disk_mb_per_deployment: 2000 },
+						},
+					})
+				),
+				http.get("*/applications", () =>
+					HttpResponse.json({ success: true, result: [] })
+				),
+				http.post("*/applications", async ({ request }) => {
+					createdApplication = (await request.json()) as Record<
+						string,
+						unknown
+					>;
+					return HttpResponse.json({
+						success: true,
+						result: { id: "app-id", ...createdApplication },
+					});
+				})
+			);
+			// The container progress output reaches stdout through logRaw rather
+			// than console.log, so it has to be captured from the stream.
+			const stdoutWrite = vi
+				.spyOn(streams.stdout, "write")
+				.mockImplementation(() => true);
+			await runWrangler("preview --name feature/my-branch --json");
+
+			// The container application is still created, so the quiet path
+			// suppresses output without skipping work.
+			expect(createdApplication).toMatchObject({
+				name: "test-worker_feature-my-branch_MyContainer",
+			});
+			expect(stdoutWrite).not.toHaveBeenCalled();
+			const parsed = JSON.parse(std.out) as {
+				preview: { id: string };
+				deployment: { id: string };
+			};
+			expect(parsed.preview.id).toBe("preview-id-json-containers");
+			expect(parsed.deployment.id).toBe("deployment-id-json-containers");
+		});
+
+		// A class may be bound both locally and cross-script. Container options are
+		// resolved by finding the first binding with a matching class name, so a
+		// cross-script binding listed first used to make the container fail as
+		// though another Worker owned it.
+		test("should resolve a container whose class is also bound cross-script earlier in the config", async ({
+			expect,
+		}) => {
+			writeFileSync(
+				"src/index.ts",
+				"export class MyContainer { fetch() { return new Response('ok'); } } export default { fetch() { return new Response('ok'); } };"
+			);
+			writeFileSync(
+				"wrangler.json",
+				JSON.stringify({
+					name: "test-worker",
+					main: "src/index.ts",
+					compatibility_date: "2025-01-01",
+					previews: {
+						durable_objects: {
+							bindings: [
+								{
+									name: "FOREIGN_CONTAINER",
+									class_name: "MyContainer",
+									script_name: "owner-worker",
+								},
+								{ name: "MY_CONTAINER", class_name: "MyContainer" },
+							],
+						},
+						containers: [
+							{
+								class_name: "MyContainer",
+								image: "registry.cloudflare.com/some-account-id/test:latest",
+							},
+						],
+					},
+				})
+			);
+			vi.spyOn(user, "getScopes").mockReturnValue(["containers:write"]);
+			let createdApplication: Record<string, unknown> | undefined;
+			msw.use(
+				http.get(
+					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
+					() =>
+						HttpResponse.json(
+							{
+								success: false,
+								result: null,
+								errors: [{ code: 10025, message: "Preview not found" }],
+							},
+							{ status: 404 }
+						)
+				),
+				http.post(
+					`*/accounts/:accountId/workers/workers/:workerId/previews`,
+					() =>
+						HttpResponse.json(
+							{
+								success: true,
+								result: {
+									id: "preview-id-containers",
+									name: "feature/my-branch",
+									slug: "feature-my-branch",
+									urls: ["https://test-preview.test-worker.cloudflare.app"],
+									worker_name: "test-worker",
+									created_on: new Date().toISOString(),
+								},
+							},
+							{ status: 201 }
+						)
+				),
+				http.post(
+					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId/deployments`,
+					() =>
+						HttpResponse.json(
+							{
+								success: true,
+								result: {
+									id: "deployment-id-containers",
+									preview_id: "preview-id-containers",
+									preview_name: "feature/my-branch",
+									urls: ["https://containers.test-worker.cloudflare.app"],
+									compatibility_date: "2025-01-01",
+									env: {
+										FOREIGN_CONTAINER: {
+											type: "durable_object_namespace",
+											class_name: "MyContainer",
+											namespace_id: "other-worker-do-ns-id",
+											script_name: "owner-worker",
+										},
+										MY_CONTAINER: {
+											type: "durable_object_namespace",
+											class_name: "MyContainer",
+											namespace_id: "preview-do-ns-id",
+										},
+									},
+									created_on: new Date().toISOString(),
+								},
+							},
+							{ status: 201 }
+						)
+				),
+				http.get("*/me", () =>
+					HttpResponse.json({
+						success: true,
+						result: {
+							external_account_id: "some-account-id",
+							limits: { disk_mb_per_deployment: 2000 },
+						},
+					})
+				),
+				http.get("*/applications", () =>
+					HttpResponse.json({ success: true, result: [] })
+				),
+				http.post("*/applications", async ({ request }) => {
+					createdApplication = (await request.json()) as Record<
+						string,
+						unknown
+					>;
+					return HttpResponse.json({
+						success: true,
+						result: { id: "app-id", ...createdApplication },
+					});
+				})
+			);
+
+			await runWrangler("preview --name feature/my-branch");
+
+			expect(createdApplication).toMatchObject({
+				name: "test-worker_feature-my-branch_MyContainer",
+				durable_objects: { namespace_id: "preview-do-ns-id" },
+			});
+		});
+
 		test("should not propagate top-level containers into the preview deployment", async ({
 			expect,
 		}) => {
@@ -2156,130 +2438,6 @@ describe("wrangler preview", () => {
 			expect(deploymentRequestBody).not.toHaveProperty("containers");
 		});
 
-		test("should include only DO-bound container classes in deployment", async ({
-			expect,
-		}) => {
-			writeFileSync(
-				"src/index.ts",
-				"export class BoundContainer { fetch() { return new Response('ok'); } } export class UnboundContainer { fetch() { return new Response('ok'); } } export default { fetch() { return new Response('ok'); } };"
-			);
-			writeFileSync(
-				"wrangler.json",
-				JSON.stringify({
-					name: "test-worker",
-					main: "src/index.ts",
-					compatibility_date: "2025-01-01",
-					previews: {
-						durable_objects: {
-							bindings: [
-								{
-									name: "BOUND_CONTAINER",
-									class_name: "BoundContainer",
-								},
-							],
-						},
-						containers: [
-							{
-								class_name: "BoundContainer",
-								image: "registry.cloudflare.com/some-account-id/bound:latest",
-							},
-							{
-								class_name: "UnboundContainer",
-								image: "registry.cloudflare.com/some-account-id/unbound:latest",
-							},
-						],
-					},
-				})
-			);
-			vi.spyOn(user, "getScopes").mockReturnValue(["containers:write"]);
-			let deploymentRequestBody: Record<string, unknown> | undefined;
-			msw.use(
-				http.get(
-					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
-					() =>
-						HttpResponse.json(
-							{
-								success: false,
-								result: null,
-								errors: [{ code: 10025, message: "Preview not found" }],
-							},
-							{ status: 404 }
-						)
-				),
-				http.post(
-					`*/accounts/:accountId/workers/workers/:workerId/previews`,
-					() =>
-						HttpResponse.json(
-							{
-								success: true,
-								result: {
-									id: "preview-id-bound-only",
-									name: "test-preview",
-									slug: "test-preview",
-									urls: ["https://test-preview.test-worker.cloudflare.app"],
-									worker_name: "test-worker",
-									created_on: new Date().toISOString(),
-								},
-							},
-							{ status: 201 }
-						)
-				),
-				http.post(
-					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId/deployments`,
-					async ({ request }) => {
-						deploymentRequestBody = (await request.json()) as Record<
-							string,
-							unknown
-						>;
-						return HttpResponse.json(
-							{
-								success: true,
-								result: {
-									id: "deployment-id-bound-only",
-									preview_id: "preview-id-bound-only",
-									preview_name: "test-preview",
-									urls: ["https://boundonly.test-worker.cloudflare.app"],
-									compatibility_date: "2025-01-01",
-									env: {
-										BOUND_CONTAINER: {
-											type: "durable_object_namespace",
-											class_name: "BoundContainer",
-											namespace_id: "preview-do-ns-bound",
-										},
-									},
-									created_on: new Date().toISOString(),
-								},
-							},
-							{ status: 201 }
-						);
-					}
-				),
-				http.get("*/me", () =>
-					HttpResponse.json({
-						success: true,
-						result: {
-							external_account_id: "some-account-id",
-							limits: { disk_mb_per_deployment: 2000 },
-						},
-					})
-				),
-				http.get("*/applications", () =>
-					HttpResponse.json({ success: true, result: [] })
-				),
-				http.post("*/applications", async ({ request }) => {
-					const body = (await request.json()) as Record<string, unknown>;
-					return HttpResponse.json({
-						success: true,
-						result: { id: "app-id", ...body },
-					});
-				})
-			);
-			await runWrangler("preview --name test-preview");
-			expect(deploymentRequestBody?.containers).toEqual([
-				{ class_name: "BoundContainer" },
-			]);
-		});
-
 		test("should exclude containers whose DO binding has script_name set", async ({
 			expect,
 		}) => {
@@ -2383,6 +2541,93 @@ describe("wrangler preview", () => {
 			expect(createApplicationCalls).toBe(0);
 		});
 
+		test("should fail before creating the preview deployment when a container's class_name matches no preview Durable Object binding", async ({
+			expect,
+		}) => {
+			writeFileSync(
+				"src/index.ts",
+				"export class MyContainer { fetch() { return new Response('ok'); } } export default { fetch() { return new Response('ok'); } };"
+			);
+			writeFileSync(
+				"wrangler.json",
+				JSON.stringify({
+					name: "test-worker",
+					main: "src/index.ts",
+					compatibility_date: "2025-01-01",
+					previews: {
+						durable_objects: {
+							bindings: [{ name: "MY_CONTAINER", class_name: "MyContainer" }],
+						},
+						// Typo: no `previews.durable_objects` binding declares
+						// "MyContainerTypo", so this entry resolves to nothing.
+						containers: [
+							{
+								class_name: "MyContainerTypo",
+								image: "registry.cloudflare.com/some-account-id/test:latest",
+							},
+						],
+					},
+				})
+			);
+			let createDeploymentCalls = 0;
+			msw.use(
+				http.get(
+					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
+					() =>
+						HttpResponse.json(
+							{
+								success: false,
+								result: null,
+								errors: [{ code: 10025, message: "Preview not found" }],
+							},
+							{ status: 404 }
+						)
+				),
+				http.post(
+					`*/accounts/:accountId/workers/workers/:workerId/previews`,
+					() =>
+						HttpResponse.json(
+							{
+								success: true,
+								result: {
+									id: "preview-id-unmatched-class",
+									name: "test-preview",
+									slug: "test-preview",
+									urls: ["https://test-preview.test-worker.cloudflare.app"],
+									worker_name: "test-worker",
+									created_on: new Date().toISOString(),
+								},
+							},
+							{ status: 201 }
+						)
+				),
+				http.post(
+					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId/deployments`,
+					() => {
+						createDeploymentCalls++;
+						return HttpResponse.json(
+							{ success: true, result: {} },
+							{ status: 201 }
+						);
+					}
+				)
+			);
+
+			let errorMessage = "";
+			try {
+				await runWrangler("preview --name test-preview");
+			} catch (e) {
+				errorMessage = (e as Error).message;
+			}
+			expect(errorMessage).toContain(
+				'The container class_name "MyContainerTypo" in "previews.containers" does not match any Durable Object binding in "previews.durable_objects".'
+			);
+			expect(errorMessage).toContain(
+				'the Durable Object must be declared under "previews.durable_objects"'
+			);
+			expect(createDeploymentCalls).toBe(0);
+		});
+
 		test("should throw a UserError when the preview deployment env is missing namespace_id for a container's class", async ({
 			expect,
 		}) => {
@@ -2473,6 +2718,189 @@ describe("wrangler preview", () => {
 			await expect(runWrangler("preview --name test-preview")).rejects.toThrow(
 				/did not return a namespace_id/
 			);
+		});
+
+		test("should fail before creating the preview deployment when a container's image belongs to a different account", async ({
+			expect,
+		}) => {
+			writeFileSync(
+				"src/index.ts",
+				"export class MyContainer { fetch() { return new Response('ok'); } } export default { fetch() { return new Response('ok'); } };"
+			);
+			writeFileSync(
+				"wrangler.json",
+				JSON.stringify({
+					name: "test-worker",
+					main: "src/index.ts",
+					compatibility_date: "2025-01-01",
+					previews: {
+						durable_objects: {
+							bindings: [{ name: "MY_CONTAINER", class_name: "MyContainer" }],
+						},
+						containers: [
+							{
+								class_name: "MyContainer",
+								image:
+									"registry.cloudflare.com/ffffffffffffffffffffffffffffffff/test:latest",
+							},
+						],
+					},
+				})
+			);
+			vi.spyOn(user, "getScopes").mockReturnValue(["containers:write"]);
+			let createDeploymentCalls = 0;
+			msw.use(
+				http.get(
+					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
+					() =>
+						HttpResponse.json(
+							{
+								success: false,
+								result: null,
+								errors: [{ code: 10025, message: "Preview not found" }],
+							},
+							{ status: 404 }
+						)
+				),
+				http.post(
+					`*/accounts/:accountId/workers/workers/:workerId/previews`,
+					() =>
+						HttpResponse.json(
+							{
+								success: true,
+								result: {
+									id: "preview-id-bad-account",
+									name: "test-preview",
+									slug: "test-preview",
+									urls: [],
+									worker_name: "test-worker",
+									created_on: new Date().toISOString(),
+								},
+							},
+							{ status: 201 }
+						)
+				),
+				http.post(
+					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId/deployments`,
+					() => {
+						createDeploymentCalls++;
+						return HttpResponse.json(
+							{
+								success: true,
+								result: {
+									id: "deployment-id-bad-account",
+									env: {},
+									created_on: new Date().toISOString(),
+								},
+							},
+							{ status: 201 }
+						);
+					}
+				)
+			);
+			await expect(runWrangler("preview --name test-preview")).rejects.toThrow(
+				/does not belong to your account/
+			);
+			// Creating the (empty) Preview resource itself is harmless. The
+			// deployment is what actually goes live and would advertise
+			// container-backed DO classes, so it must never be created for a
+			// config that fails container validation.
+			expect(createDeploymentCalls).toBe(0);
+		});
+
+		test("should fail before creating the preview deployment when Docker cannot be launched for a container built from a Dockerfile", async ({
+			expect,
+		}) => {
+			vi.stubEnv("WRANGLER_DOCKER_BIN", "/usr/bin/bad-docker-path");
+			writeFileSync(
+				"src/index.ts",
+				"export class MyContainer { fetch() { return new Response('ok'); } } export default { fetch() { return new Response('ok'); } };"
+			);
+			writeFileSync("Dockerfile", "FROM scratch");
+			writeFileSync(
+				"wrangler.json",
+				JSON.stringify({
+					name: "test-worker",
+					main: "src/index.ts",
+					compatibility_date: "2025-01-01",
+					previews: {
+						durable_objects: {
+							bindings: [{ name: "MY_CONTAINER", class_name: "MyContainer" }],
+						},
+						containers: [
+							{
+								class_name: "MyContainer",
+								image: "./Dockerfile",
+							},
+						],
+					},
+				})
+			);
+			vi.spyOn(user, "getScopes").mockReturnValue(["containers:write"]);
+			let createDeploymentCalls = 0;
+			msw.use(
+				http.get(
+					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
+					() =>
+						HttpResponse.json(
+							{
+								success: false,
+								result: null,
+								errors: [{ code: 10025, message: "Preview not found" }],
+							},
+							{ status: 404 }
+						)
+				),
+				http.post(
+					`*/accounts/:accountId/workers/workers/:workerId/previews`,
+					() =>
+						HttpResponse.json(
+							{
+								success: true,
+								result: {
+									id: "preview-id-no-docker",
+									name: "test-preview",
+									slug: "test-preview",
+									urls: [],
+									worker_name: "test-worker",
+									created_on: new Date().toISOString(),
+								},
+							},
+							{ status: 201 }
+						)
+				),
+				http.post(
+					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId/deployments`,
+					() => {
+						createDeploymentCalls++;
+						return HttpResponse.json(
+							{
+								success: true,
+								result: {
+									id: "deployment-id-no-docker",
+									env: {},
+									created_on: new Date().toISOString(),
+								},
+							},
+							{ status: 201 }
+						);
+					}
+				)
+			);
+			let errorMessage = "";
+			try {
+				await runWrangler("preview --name test-preview");
+			} catch (e) {
+				errorMessage = (e as Error).message;
+			}
+			expect(errorMessage).not.toBe("");
+			expect(errorMessage).toContain(
+				"The Docker CLI is needed to build the configured image before creating a preview but could not be launched."
+			);
+			expect(errorMessage).toContain(
+				'set "image" to a prebuilt registry image instead of a Dockerfile path'
+			);
+			expect(createDeploymentCalls).toBe(0);
 		});
 
 		test("should include source maps in deployment modules when upload_source_maps is enabled", async ({
@@ -3863,184 +4291,6 @@ describe("wrangler preview", () => {
 			);
 			await runWrangler("preview delete --env staging --name test-preview -y");
 			expect(deleteUrl).toContain("/workers/workers/staging-worker/previews/");
-		});
-
-		test("should delete preview-scoped container applications when previews.containers is configured", async ({
-			expect,
-		}) => {
-			mkdirSync("src", { recursive: true });
-			writeFileSync(
-				"src/index.ts",
-				"export class MyContainer { fetch() { return new Response('ok'); } } export default { fetch() { return new Response('ok'); } };"
-			);
-			writeFileSync(
-				"wrangler.json",
-				JSON.stringify({
-					name: "test-worker",
-					main: "src/index.ts",
-					compatibility_date: "2025-01-01",
-					previews: {
-						durable_objects: {
-							bindings: [{ name: "MY_CONTAINER", class_name: "MyContainer" }],
-						},
-						containers: [
-							{
-								class_name: "MyContainer",
-								image: "registry.cloudflare.com/some-account-id/test:latest",
-							},
-						],
-					},
-				})
-			);
-			vi.spyOn(user, "getScopes").mockReturnValue(["containers:write"]);
-			const deletedAppIds: string[] = [];
-			msw.use(
-				http.get(
-					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
-					() =>
-						HttpResponse.json({
-							success: true,
-							result: {
-								id: "preview-id-cleanup",
-								name: "feature/my-branch",
-								slug: "feature-my-branch",
-								urls: [],
-								worker_name: "test-worker",
-								created_on: new Date().toISOString(),
-							},
-						})
-				),
-				http.delete(
-					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
-					() => HttpResponse.json({ success: true, result: null })
-				),
-				http.get("*/me", () =>
-					HttpResponse.json({
-						success: true,
-						result: {
-							external_account_id: "some-account-id",
-							limits: { disk_mb_per_deployment: 2000 },
-						},
-					})
-				),
-				http.get("*/applications", () =>
-					HttpResponse.json({
-						success: true,
-						result: [
-							{
-								id: "matching-app-1",
-								name: "test-worker_feature-my-branch_MyContainer",
-							},
-							{
-								id: "matching-app-2",
-								name: "test-worker_feature-my-branch_OtherClass",
-							},
-							{
-								id: "different-preview",
-								name: "test-worker_other-branch_MyContainer",
-							},
-							{
-								id: "different-worker",
-								name: "another-worker_feature-my-branch_MyContainer",
-							},
-							{
-								id: "prod-app",
-								name: "test-worker-MyContainer",
-							},
-						],
-					})
-				),
-				http.delete("*/applications/:id", ({ params }) => {
-					deletedAppIds.push(params.id as string);
-					return HttpResponse.json({ success: true, result: null });
-				})
-			);
-			await runWrangler(
-				"preview delete --name feature/my-branch -y --worker-name test-worker"
-			);
-			expect(deletedAppIds.sort()).toEqual([
-				"matching-app-1",
-				"matching-app-2",
-			]);
-		});
-
-		test("should not list applications when no previews.containers are configured", async ({
-			expect,
-		}) => {
-			let listApplicationsCalls = 0;
-			msw.use(
-				http.delete(
-					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
-					() => HttpResponse.json({ success: true, result: null })
-				),
-				http.get("*/applications", () => {
-					listApplicationsCalls++;
-					return HttpResponse.json({ success: true, result: [] });
-				})
-			);
-			await runWrangler(
-				"preview delete --name my-feature -y --worker-name test-worker"
-			);
-			expect(listApplicationsCalls).toBe(0);
-		});
-
-		test("should continue deleting the preview when container cleanup fails", async ({
-			expect,
-		}) => {
-			mkdirSync("src", { recursive: true });
-			writeFileSync(
-				"src/index.ts",
-				"export class MyContainer { fetch() { return new Response('ok'); } } export default { fetch() { return new Response('ok'); } };"
-			);
-			writeFileSync(
-				"wrangler.json",
-				JSON.stringify({
-					name: "test-worker",
-					main: "src/index.ts",
-					compatibility_date: "2025-01-01",
-					previews: {
-						durable_objects: {
-							bindings: [{ name: "MY_CONTAINER", class_name: "MyContainer" }],
-						},
-						containers: [
-							{
-								class_name: "MyContainer",
-								image: "registry.cloudflare.com/some-account-id/test:latest",
-							},
-						],
-					},
-				})
-			);
-			vi.spyOn(user, "getScopes").mockReturnValue(["containers:write"]);
-			let previewDeleted = false;
-			msw.use(
-				http.get(
-					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
-					() =>
-						HttpResponse.json(
-							{
-								success: false,
-								result: null,
-								errors: [{ code: 10025, message: "Preview not found" }],
-							},
-							{ status: 404 }
-						)
-				),
-				http.delete(
-					`*/accounts/:accountId/workers/workers/:workerId/previews/:previewId`,
-					() => {
-						previewDeleted = true;
-						return HttpResponse.json({ success: true, result: null });
-					}
-				)
-			);
-			await runWrangler(
-				"preview delete --name my-feature -y --worker-name test-worker"
-			);
-			expect(previewDeleted).toBe(true);
-			expect(std.warn).toContain(
-				'Preview "my-feature" was not found; skipping container application cleanup'
-			);
 		});
 	});
 });
